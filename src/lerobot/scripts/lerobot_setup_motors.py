@@ -34,6 +34,7 @@ from lerobot.robots import (  # noqa: F401
     koch_follower,
     lekiwi,
     make_robot_from_config,
+    nmini_follower,
     omx_follower,
     so_follower,
 )
@@ -51,6 +52,7 @@ COMPATIBLE_DEVICES = [
     "koch_follower",
     "koch_leader",
     "omx_follower",
+    "nmini_follower",
     "omx_leader",
     "openarm_mini",
     "so100_follower",
