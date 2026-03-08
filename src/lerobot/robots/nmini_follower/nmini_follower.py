@@ -167,6 +167,12 @@ class NMiniFollower(Robot):
                 self.bus.write("I_Coefficient", motor, 0)
                 self.bus.write("D_Coefficient", motor, 32)
 
+                if motor == "larm_joint1":
+                    self.bus.write("P_Coefficient", motor, 96)
+
+                if motor == "larm_joint2":
+                    self.bus.write("P_Coefficient", motor, 64)
+
                 if motor == "larm_finger_joint":
                     self.bus.write("Max_Torque_Limit", motor, 500)
                     self.bus.write("Protection_Current", motor, 250)
