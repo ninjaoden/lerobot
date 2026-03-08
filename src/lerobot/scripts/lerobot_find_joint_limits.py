@@ -48,6 +48,7 @@ from lerobot.robots import (  # noqa: F401
     bi_so_follower,
     koch_follower,
     make_robot_from_config,
+    nmini_follower,
     omx_follower,
     openarm_follower,
     so_follower,
