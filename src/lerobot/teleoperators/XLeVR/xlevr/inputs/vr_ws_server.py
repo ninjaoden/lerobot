@@ -272,7 +272,8 @@ class VRWebSocketServer(BaseInputProvider):
                     "source": "vr_trigger",
                     "trigger": trigger,
                     "trigger_active": trigger_active,
-                    "thumbstick": thumbstick
+                    "thumbstick": thumbstick,
+                    "gripActive": grip_active
                 }
             )
             await self.send_goal(gripper_goal)
@@ -306,7 +307,8 @@ class VRWebSocketServer(BaseInputProvider):
                         "reset_target_to_current": True,
                         "trigger": trigger,
                         "trigger_active": trigger_active,
-                        "thumbstick": thumbstick
+                        "thumbstick": thumbstick,
+                        "gripActive": grip_active
                     }
                 )
                 await self.send_goal(reset_goal)
@@ -341,9 +343,12 @@ class VRWebSocketServer(BaseInputProvider):
                     "relative_position": False,  # 标记为绝对位置
                     "vr_position": position_array.tolist(),
                     "scaled_position": absolute_position.tolist(),
+                    "rotation": rotation,
+                    "quaternion": quaternion,
                     "trigger": trigger,
                     "trigger_active": trigger_active,
-                    "thumbstick": thumbstick
+                    "thumbstick": thumbstick,
+                    "gripActive": grip_active
                 }
             )
             await self.send_goal(goal)
@@ -464,7 +469,8 @@ class VRWebSocketServer(BaseInputProvider):
                     "source": "vr_grip_release",
                     "trigger": 0.0,
                     "trigger_active": False,
-                    "thumbstick": {}
+                    "thumbstick": {},
+                    "gripActive": False
                 }
             )
             await self.send_goal(goal)
@@ -486,7 +492,8 @@ class VRWebSocketServer(BaseInputProvider):
                     "source": "vr_trigger_release",
                     "trigger": 0.0,
                     "trigger_active": False,
-                    "thumbstick": {}
+                    "thumbstick": {},
+                    "gripActive": controller.grip_active
                 }
             )
             await self.send_goal(goal)
