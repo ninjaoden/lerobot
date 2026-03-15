@@ -175,6 +175,7 @@ class VRMonitor:
         self.right_goal = None
         self.headset_goal = None  # Add headset goal
         self._goal_lock = threading.Lock()  # Add thread lock
+        self._last_pressed_buttons = {"left": None, "right": None, "headset": None}
     
     def initialize(self):
         """Initialize VR monitor"""
@@ -277,6 +278,8 @@ class VRMonitor:
                     
                     # Maintain backward compatibility, save latest goal
                     self.latest_goal = goal
+
+                self.print_pressed_buttons(goal)
                 
             except asyncio.TimeoutError:
                 # Timeout, continue loop
@@ -313,6 +316,48 @@ class VRMonitor:
             print(f"   Metadata: {goal.metadata}")
         
         print("-" * 30)
+
+    def print_pressed_buttons(self, goal):
+        """Print the currently pressed buttons when their state changes."""
+        arm = getattr(goal, "arm", None)
+        if arm not in self._last_pressed_buttons:
+            return
+
+        metadata = getattr(goal, "metadata", None) or {}
+        buttons = metadata.get("buttons", {})
+        if not isinstance(buttons, dict):
+            buttons = {}
+
+        pressed_buttons = tuple(self.get_pressed_button_labels(arm, buttons))
+        if self._last_pressed_buttons[arm] == pressed_buttons:
+            return
+
+        self._last_pressed_buttons[arm] = pressed_buttons
+        label = ", ".join(pressed_buttons) if pressed_buttons else "(none)"
+        print(f"[VRMonitor] {arm.upper()} pressed buttons: {label}")
+
+    def get_pressed_button_labels(self, arm: str, buttons: dict) -> list[str]:
+        """Return button labels in physical controller order for each hand."""
+        primary_order = ["x", "y"] if arm == "left" else ["a", "b"] if arm == "right" else []
+        secondary_order = ["squeeze", "thumbstick", "menu"]
+
+        labels: list[str] = []
+        seen: set[str] = set()
+
+        for key in [*primary_order, *secondary_order]:
+            if bool(buttons.get(key, False)):
+                labels.append(key.upper())
+                seen.add(key)
+
+        alias_keys = {"a", "b"} if arm == "left" else {"x", "y"} if arm == "right" else set()
+        for key, is_pressed in buttons.items():
+            normalized_key = str(key).lower()
+            if normalized_key in seen or normalized_key in alias_keys:
+                continue
+            if bool(is_pressed):
+                labels.append(normalized_key.upper())
+
+        return labels
     
     def get_latest_goal_nowait(self, arm=None):
         """Return the latest VR control goal if available, else None.

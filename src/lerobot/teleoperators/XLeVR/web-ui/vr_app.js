@@ -426,6 +426,24 @@ AFRAME.registerComponent('controller-updater', {
         quaternion: null
     };
 
+    const isButtonPressed = (gamepad, ...indices) => {
+        return indices.some((index) => !!gamepad?.buttons?.[index]?.pressed);
+    };
+
+    const getFaceButtons = (hand, gamepad) => {
+        const primaryButton = hand === 'left' ? 'x' : 'a';
+        const secondaryButton = hand === 'left' ? 'y' : 'b';
+
+        return {
+            [primaryButton]: isButtonPressed(gamepad, 4),
+            [secondaryButton]: isButtonPressed(gamepad, 5),
+            squeeze: isButtonPressed(gamepad, 1),
+            // Some runtimes expose thumbstick click at 2, others at 3.
+            thumbstick: isButtonPressed(gamepad, 2, 3),
+            menu: isButtonPressed(gamepad, 6)
+        };
+    };
+
     // Update Left Hand Text & Collect Data
     // 移除object3D.visible检查，确保即使控制器不可见也能收集数据
     if (this.leftHand && this.leftHand.object3D) {
@@ -489,14 +507,7 @@ AFRAME.registerComponent('controller-updater', {
                     x: leftGamepad.axes[2] || 0,
                     y: leftGamepad.axes[3] || 0
                 };
-                // 侧边按钮
-                leftController.buttons = {
-                    a: !!leftGamepad.buttons[3]?.pressed,
-                    b: !!leftGamepad.buttons[4]?.pressed,
-                    squeeze: !!leftGamepad.buttons[1]?.pressed,
-                    thumbstick: !!leftGamepad.buttons[2]?.pressed,
-                    menu: !!leftGamepad.buttons[6]?.pressed
-                };
+                leftController.buttons = getFaceButtons('left', leftGamepad);
             }
         }
     } else {
@@ -566,14 +577,7 @@ AFRAME.registerComponent('controller-updater', {
                     x: rightGamepad.axes[2] || 0,
                     y: rightGamepad.axes[3] || 0
                 };
-                // 侧边按钮
-                rightController.buttons = {
-                    a: !!rightGamepad.buttons[3]?.pressed,
-                    b: !!rightGamepad.buttons[4]?.pressed,
-                    squeeze: !!rightGamepad.buttons[1]?.pressed,
-                    thumbstick: !!rightGamepad.buttons[2]?.pressed,
-                    menu: !!rightGamepad.buttons[6]?.pressed
-                };
+                rightController.buttons = getFaceButtons('right', rightGamepad);
             }
         }
     } else {

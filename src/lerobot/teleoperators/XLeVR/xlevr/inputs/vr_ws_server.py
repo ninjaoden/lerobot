@@ -255,6 +255,7 @@ class VRWebSocketServer(BaseInputProvider):
         grip_active = data.get('gripActive', False)
         trigger = data.get('trigger', 0)
         thumbstick = data.get('thumbstick', {})
+        buttons = self.normalize_buttons(hand, data.get('buttons', {}))
         
         controller = self.left_controller if hand == 'left' else self.right_controller
         
@@ -273,6 +274,7 @@ class VRWebSocketServer(BaseInputProvider):
                     "trigger": trigger,
                     "trigger_active": trigger_active,
                     "thumbstick": thumbstick,
+                    "buttons": buttons,
                     "gripActive": grip_active
                 }
             )
@@ -308,6 +310,7 @@ class VRWebSocketServer(BaseInputProvider):
                         "trigger": trigger,
                         "trigger_active": trigger_active,
                         "thumbstick": thumbstick,
+                        "buttons": buttons,
                         "gripActive": grip_active
                     }
                 )
@@ -348,6 +351,7 @@ class VRWebSocketServer(BaseInputProvider):
                     "trigger": trigger,
                     "trigger_active": trigger_active,
                     "thumbstick": thumbstick,
+                    "buttons": buttons,
                     "gripActive": grip_active
                 }
             )
@@ -470,6 +474,7 @@ class VRWebSocketServer(BaseInputProvider):
                     "trigger": 0.0,
                     "trigger_active": False,
                     "thumbstick": {},
+                    "buttons": {},
                     "gripActive": False
                 }
             )
@@ -493,12 +498,39 @@ class VRWebSocketServer(BaseInputProvider):
                     "trigger": 0.0,
                     "trigger_active": False,
                     "thumbstick": {},
+                    "buttons": {},
                     "gripActive": controller.grip_active
                 }
             )
             await self.send_goal(goal)
             
             logger.info(f"🤏 {hand.upper()} gripper CLOSED (trigger released)")
+
+    def normalize_buttons(self, hand: str, buttons: Dict | None) -> Dict[str, bool]:
+        """Expose the face buttons with both generic and hand-specific aliases."""
+        normalized = {
+            str(name).lower(): bool(is_pressed)
+            for name, is_pressed in (buttons or {}).items()
+        }
+
+        if 'x' in normalized and 'a' not in normalized:
+            normalized['a'] = normalized['x']
+        if 'a' in normalized and 'x' not in normalized:
+            normalized['x'] = normalized['a']
+
+        if 'y' in normalized and 'b' not in normalized:
+            normalized['b'] = normalized['y']
+        if 'b' in normalized and 'y' not in normalized:
+            normalized['y'] = normalized['b']
+
+        if hand == 'left':
+            normalized.setdefault('x', normalized.get('a', False))
+            normalized.setdefault('y', normalized.get('b', False))
+        elif hand == 'right':
+            normalized.setdefault('a', normalized.get('x', False))
+            normalized.setdefault('b', normalized.get('y', False))
+
+        return normalized
     
     def euler_to_quaternion(self, euler_deg: Dict[str, float]) -> np.ndarray:
         """Convert Euler angles in degrees to quaternion [x, y, z, w]."""
