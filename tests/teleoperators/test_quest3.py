@@ -7,7 +7,7 @@ import time
 
 from lerobot.processor.converters import create_transition
 from lerobot.processor.pipeline import TransitionKey
-from lerobot.teleoperators.quest3 import MapQuest3ActionToRobotAction, Quest3, Quest3Config
+from lerobot.teleoperators.quest3 import MapQuest3ActionToRobotAction, Quest3, Quest3Config, Quest3Hand
 from lerobot.teleoperators.utils import make_teleoperator_from_config
 from lerobot.utils.rotation import Rotation
 
@@ -105,6 +105,26 @@ def test_quest3_get_action_tracks_relative_pose(monkeypatch):
     assert released_action["quest3.enabled"] is False
     assert np.allclose(released_action["quest3.pos"], np.zeros(3))
     assert released_action["quest3.raw_inputs"]["trigger_pressed"] is False
+
+
+def test_quest3_get_action_exposes_face_buttons(monkeypatch):
+    monkeypatch.setattr(Quest3, "runtime_cls", FakeQuest3Runtime)
+
+    teleop = Quest3(Quest3Config(hand=Quest3Hand.LEFT))
+    teleop.connect()
+
+    runtime = teleop.runtime
+    runtime.goal = _goal(buttons={"a": True, "b": False, "thumbstick": True})
+    runtime.goal_timestamp = time.monotonic()
+
+    action = teleop.get_action()
+    buttons = action["quest3.raw_inputs"]["buttons"]
+
+    assert buttons["a"] is True
+    assert buttons["x"] is True
+    assert buttons["b"] is False
+    assert buttons["y"] is False
+    assert buttons["thumbstick"] is True
 
 
 def test_map_quest3_action_to_robot_action():

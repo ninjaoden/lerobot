@@ -23,7 +23,7 @@ class Quest3(Teleoperator):
 
     The device is intentionally robot-agnostic:
     - grip press latches a local origin for relative 6-DoF motion
-    - trigger state is exposed as raw input metadata
+    - trigger and face button state are exposed as raw input metadata
     - robot/world-frame mapping is handled by downstream processors
     """
 
@@ -128,6 +128,7 @@ class Quest3(Teleoperator):
             "trigger_pressed": False,
             "trigger_value": 0.0,
             "thumbstick": {},
+            "buttons": {},
             "source": None,
             "metadata": {},
         }
@@ -146,6 +147,7 @@ class Quest3(Teleoperator):
         grip_pressed = bool(metadata.get("gripActive", False))
         trigger_value = float(metadata.get("trigger", 0.0) or 0.0)
         trigger_pressed = bool(metadata.get("trigger_active", trigger_value > 0.5))
+        buttons = self._extract_buttons(metadata)
 
         self._raw_inputs = {
             "hand": self.config.hand.value,
@@ -154,6 +156,7 @@ class Quest3(Teleoperator):
             "trigger_pressed": trigger_pressed,
             "trigger_value": trigger_value,
             "thumbstick": metadata.get("thumbstick", {}),
+            "buttons": buttons,
             "source": metadata.get("source"),
             "metadata": metadata,
         }
@@ -184,6 +187,7 @@ class Quest3(Teleoperator):
             "grip_pressed": False,
             "trigger_pressed": False,
             "trigger_value": 0.0,
+            "buttons": {},
         }
 
     def _extract_position(self, metadata: dict[str, Any]) -> np.ndarray | None:
@@ -210,3 +214,22 @@ class Quest3(Teleoperator):
             dtype=float,
         )
         return Rotation.from_quat(quat_xyzw)
+
+    def _extract_buttons(self, metadata: dict[str, Any]) -> dict[str, bool]:
+        buttons = metadata.get("buttons", {})
+        if not isinstance(buttons, dict):
+            return {}
+
+        normalized = {str(name).lower(): bool(is_pressed) for name, is_pressed in buttons.items()}
+
+        if "x" in normalized and "a" not in normalized:
+            normalized["a"] = normalized["x"]
+        if "a" in normalized and "x" not in normalized:
+            normalized["x"] = normalized["a"]
+
+        if "y" in normalized and "b" not in normalized:
+            normalized["b"] = normalized["y"]
+        if "b" in normalized and "y" not in normalized:
+            normalized["y"] = normalized["b"]
+
+        return normalized

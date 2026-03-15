@@ -74,6 +74,42 @@ class _Quest3ToNMiniEEBoundsAndSafety(EEBoundsAndSafety):
         return action
 
 
+def _button_pressed(raw_inputs: dict, button_names: tuple[str, ...]) -> bool:
+    buttons = raw_inputs.get("buttons", {})
+    if not isinstance(buttons, dict):
+        return False
+    return any(bool(buttons.get(name, False)) for name in button_names)
+
+
+def _gripper_button_labels(hand: Quest3Hand) -> tuple[str, str]:
+    if hand is Quest3Hand.LEFT:
+        return ("X", "Y")
+    return ("A", "B")
+
+
+@dataclass
+class _MapQuest3ActionToNMiniAction(MapQuest3ActionToRobotAction):
+    gripper_close_buttons: tuple[str, ...] = ("x", "a")
+    gripper_open_buttons: tuple[str, ...] = ("y", "b")
+
+    def action(self, action: RobotAction) -> RobotAction:
+        raw_inputs = dict(action["quest3.raw_inputs"])
+        action = super().action(action)
+
+        fresh = bool(raw_inputs.get("fresh", False))
+        close_pressed = _button_pressed(raw_inputs, self.gripper_close_buttons)
+        open_pressed = _button_pressed(raw_inputs, self.gripper_open_buttons)
+
+        if not fresh or close_pressed == open_pressed:
+            action["gripper_vel"] = 0.0
+        elif close_pressed:
+            action["gripper_vel"] = float(self.gripper_close_velocity)
+        else:
+            action["gripper_vel"] = float(self.gripper_open_velocity)
+
+        return action
+
+
 @dataclass
 class Quest3ToNMiniConfig:
     robot: NMiniFollowerConfig
@@ -92,6 +128,8 @@ class Quest3ToNMiniConfig:
     gripper_joint_name: str = "larm_finger_joint"
     gripper_open_velocity: float = 1.0
     gripper_close_velocity: float = -1.0
+    gripper_open_buttons: tuple[str, ...] = ("y", "b")
+    gripper_close_buttons: tuple[str, ...] = ("x", "a")
     gripper_speed_factor: float = 20.0
     status_print_interval_s: float = 1.0
     warn_if_no_fresh_data_after_s: float = 3.0
@@ -165,13 +203,15 @@ def main(cfg: Quest3ToNMiniConfig) -> None:
 
     quest3_to_nmini = RobotProcessorPipeline[tuple[RobotAction, RobotObservation], RobotAction](
         steps=[
-            MapQuest3ActionToRobotAction(
+            _MapQuest3ActionToNMiniAction(
                 position_axis_mapping=cfg.position_axis_mapping,
                 rotation_axis_mapping=cfg.rotation_axis_mapping,
                 position_scale=cfg.position_scale,
                 use_orientation=cfg.use_orientation,
                 gripper_open_velocity=cfg.gripper_open_velocity,
                 gripper_close_velocity=cfg.gripper_close_velocity,
+                gripper_open_buttons=cfg.gripper_open_buttons,
+                gripper_close_buttons=cfg.gripper_close_buttons,
             ),
             EEReferenceAndDelta(
                 kinematics=kinematics_solver,
@@ -204,12 +244,17 @@ def main(cfg: Quest3ToNMiniConfig) -> None:
     teleop.connect()
 
     alternate_hand = Quest3Hand.RIGHT.value if cfg.teleop.hand is Quest3Hand.LEFT else Quest3Hand.LEFT.value
+    close_label, open_label = _gripper_button_labels(cfg.teleop.hand)
     print("Starting Quest3 -> NMini teleoperation loop...")
     print(
         f"Using Quest3 {cfg.teleop.hand.value} controller. "
         f"Pass --teleop.hand={alternate_hand} to switch controllers."
     )
-    print("Hold the Quest3 grip button to enable arm motion. Use trigger for the gripper.")
+    print(
+        "Hold the Quest3 grip button to enable arm motion. "
+        f"Use {close_label} to close and {open_label} to open the gripper. "
+        "Release the button to hold the current gripper position."
+    )
 
     last_status_time = 0.0
     loop_start_time = time.monotonic()
@@ -230,7 +275,8 @@ def main(cfg: Quest3ToNMiniConfig) -> None:
                 enabled = bool(quest3_action["quest3.enabled"])
                 fresh = bool(raw_inputs.get("fresh", False))
                 grip_pressed = bool(raw_inputs.get("grip_pressed", False))
-                trigger_pressed = bool(raw_inputs.get("trigger_pressed", False))
+                close_pressed = _button_pressed(raw_inputs, cfg.gripper_close_buttons)
+                open_pressed = _button_pressed(raw_inputs, cfg.gripper_open_buttons)
                 source = raw_inputs.get("source") or "-"
 
                 max_joint_delta = max(
@@ -240,7 +286,7 @@ def main(cfg: Quest3ToNMiniConfig) -> None:
                 print(
                     "[Quest3] "
                     f"hand={cfg.teleop.hand.value} fresh={fresh} enabled={enabled} "
-                    f"grip={grip_pressed} trigger={trigger_pressed} source={source} "
+                    f"grip={grip_pressed} close_btn={close_pressed} open_btn={open_pressed} source={source} "
                     f"pos=[{pos[0]:+.3f}, {pos[1]:+.3f}, {pos[2]:+.3f}] "
                     f"max_joint_delta_deg={max_joint_delta:.2f}"
                 )
