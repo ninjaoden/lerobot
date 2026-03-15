@@ -31,7 +31,7 @@ from lerobot.robots.so_follower.robot_kinematic_processor import (
     EEBoundsAndSafety,
     EEReferenceAndDelta,
 )
-from lerobot.teleoperators.quest3 import MapQuest3ActionToRobotAction, Quest3, Quest3Config
+from lerobot.teleoperators.quest3 import MapQuest3ActionToRobotAction, Quest3, Quest3Config, Quest3Hand
 from lerobot.utils.robot_utils import precise_sleep
 
 
@@ -77,13 +77,13 @@ class _Quest3ToNMiniEEBoundsAndSafety(EEBoundsAndSafety):
 @dataclass
 class Quest3ToNMiniConfig:
     robot: NMiniFollowerConfig
-    teleop: Quest3Config = field(default_factory=Quest3Config)
+    teleop: Quest3Config = field(default_factory=lambda: Quest3Config(hand=Quest3Hand.LEFT))
     urdf_path: str = ""
     target_frame_name: str = "gripper"
     fps: int = 30
-    position_axis_mapping: tuple[str, str, str] = ("-z", "-x", "y")
-    rotation_axis_mapping: tuple[str, str, str] = ("-z", "-x", "y")
-    position_scale: float = 0.2
+    position_axis_mapping: tuple[str, str, str] = ("z", "-x", "-y")
+    rotation_axis_mapping: tuple[str, str, str] = ("z", "-x", "-y")
+    position_scale: float | tuple[float, float, float] = 0.2
     use_orientation: bool = True
     max_ee_step_m: float = 0.05
     end_effector_bounds: dict[str, list[float]] = field(
@@ -203,10 +203,11 @@ def main(cfg: Quest3ToNMiniConfig) -> None:
     _move_robot_to_startup_pose(robot, cfg)
     teleop.connect()
 
+    alternate_hand = Quest3Hand.RIGHT.value if cfg.teleop.hand is Quest3Hand.LEFT else Quest3Hand.LEFT.value
     print("Starting Quest3 -> NMini teleoperation loop...")
     print(
         f"Using Quest3 {cfg.teleop.hand.value} controller. "
-        "Pass --teleop.hand=left to switch controllers."
+        f"Pass --teleop.hand={alternate_hand} to switch controllers."
     )
     print("Hold the Quest3 grip button to enable arm motion. Use trigger for the gripper.")
 

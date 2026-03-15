@@ -289,8 +289,28 @@ class NMiniFollower(Robot):
 
     @check_if_not_connected
     def disconnect(self) -> None:
-        self.bus.disconnect(self.config.disable_torque_on_disconnect)
-        for cam in self.cameras.values():
-            cam.disconnect()
+        try:
+            self.bus.disconnect(self.config.disable_torque_on_disconnect)
+        except ConnectionError as exc:
+            logger.warning(
+                "%s lost motor communication during disconnect; forcing port close. Original error: %s",
+                self,
+                exc,
+            )
+            try:
+                self.bus.port_handler.clearPort()
+            except Exception:  # nosec B110
+                pass
+            try:
+                self.bus.port_handler.is_using = False
+            except Exception:  # nosec B110
+                pass
+            try:
+                self.bus.port_handler.closePort()
+            except Exception as close_exc:
+                logger.warning("%s failed to force-close the motor port: %s", self, close_exc)
+        finally:
+            for cam in self.cameras.values():
+                cam.disconnect()
 
         logger.info(f"{self} disconnected.")
