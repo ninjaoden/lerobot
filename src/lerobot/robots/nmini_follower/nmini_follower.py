@@ -70,6 +70,78 @@ class NMiniFollower(Robot):
 
         return full_turn_motors
 
+    @cached_property
+    def _degree_motors(self) -> tuple[str, ...]:
+        return tuple(
+            name for name, motor in self.bus.motors.items() if motor.norm_mode is MotorNormMode.DEGREES
+        )
+
+    def _zero_present_position(self, motor: str) -> int:
+        model = self.bus.motors[motor].model
+        max_res = self.bus.model_resolution_table[model] - 1
+        return int(max_res / 2)
+
+    def _raw_present_to_degrees(self, motor: str, raw_position: int) -> float:
+        model = self.bus.motors[motor].model
+        max_res = self.bus.model_resolution_table[model] - 1
+        zero_position = self._zero_present_position(motor)
+        return (raw_position - zero_position) * 360 / max_res
+
+    def _degrees_to_raw_present(self, motor: str, degrees: float) -> int:
+        model = self.bus.motors[motor].model
+        max_res = self.bus.model_resolution_table[model] - 1
+        zero_position = self._zero_present_position(motor)
+        raw_position = int((degrees * max_res / 360) + zero_position)
+        calibration = self.calibration[motor]
+        return min(calibration.range_max, max(calibration.range_min, raw_position))
+
+    def _read_motor_positions(self, motors: list[str] | None = None) -> dict[str, float]:
+        motor_names = list(self.bus.motors if motors is None else motors)
+        positions: dict[str, float] = {}
+
+        degree_motors = [motor for motor in motor_names if motor in self._degree_motors]
+        if degree_motors:
+            raw_positions = self.bus.sync_read("Present_Position", degree_motors, normalize=False)
+            positions.update(
+                {
+                    motor: self._raw_present_to_degrees(motor, int(raw_position))
+                    for motor, raw_position in raw_positions.items()
+                }
+            )
+
+        other_motors = [motor for motor in motor_names if motor not in self._degree_motors]
+        if other_motors:
+            normalized_positions = self.bus.sync_read("Present_Position", other_motors)
+            positions.update({motor: float(position) for motor, position in normalized_positions.items()})
+
+        return positions
+
+    def _write_motor_positions(self, goal_positions: dict[str, float]) -> dict[str, float]:
+        sent_positions: dict[str, float] = {}
+
+        degree_goals = {
+            motor: self._degrees_to_raw_present(motor, float(goal))
+            for motor, goal in goal_positions.items()
+            if motor in self._degree_motors
+        }
+        if degree_goals:
+            self.bus.sync_write("Goal_Position", degree_goals, normalize=False)
+            sent_positions.update(
+                {
+                    motor: self._raw_present_to_degrees(motor, raw_goal)
+                    for motor, raw_goal in degree_goals.items()
+                }
+            )
+
+        other_goals = {
+            motor: float(goal) for motor, goal in goal_positions.items() if motor not in self._degree_motors
+        }
+        if other_goals:
+            self.bus.sync_write("Goal_Position", other_goals)
+            sent_positions.update(other_goals)
+
+        return sent_positions
+
     @property
     def _motors_ft(self) -> dict[str, type]:
         return {f"{motor}.pos": float for motor in self.bus.motors}
@@ -126,7 +198,10 @@ class NMiniFollower(Robot):
         for motor in self.bus.motors:
             self.bus.write("Operating_Mode", motor, OperatingMode.POSITION.value)
 
-        input(f"Move {self} to the middle of its range of motion and press ENTER....")
+        input(
+            f"Move {self} to the URDF zero/reference pose "
+            "(the pose that should correspond to joint values of 0 degrees) and press ENTER...."
+        )
         homing_offsets = self.bus.set_half_turn_homings()
 
         range_mins: dict[str, int] = {}
@@ -187,8 +262,8 @@ class NMiniFollower(Robot):
     @check_if_not_connected
     def get_observation(self) -> RobotObservation:
         start = time.perf_counter()
-        obs_dict = self.bus.sync_read("Present_Position")
-        obs_dict = {f"{motor}.pos": val for motor, val in obs_dict.items()}
+        motor_positions = self._read_motor_positions()
+        obs_dict = {f"{motor}.pos": val for motor, val in motor_positions.items()}
         dt_ms = (time.perf_counter() - start) * 1e3
         logger.debug(f"{self} read state: {dt_ms:.1f}ms")
 
@@ -205,12 +280,12 @@ class NMiniFollower(Robot):
         goal_pos = {key.removesuffix(".pos"): val for key, val in action.items() if key.endswith(".pos")}
 
         if self.config.max_relative_target is not None:
-            present_pos = self.bus.sync_read("Present_Position")
+            present_pos = self._read_motor_positions(list(goal_pos))
             goal_present_pos = {key: (g_pos, present_pos[key]) for key, g_pos in goal_pos.items()}
             goal_pos = ensure_safe_goal_position(goal_present_pos, self.config.max_relative_target)
 
-        self.bus.sync_write("Goal_Position", goal_pos)
-        return {f"{motor}.pos": val for motor, val in goal_pos.items()}
+        sent_goal_pos = self._write_motor_positions(goal_pos)
+        return {f"{motor}.pos": val for motor, val in sent_goal_pos.items()}
 
     @check_if_not_connected
     def disconnect(self) -> None:
