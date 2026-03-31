@@ -83,7 +83,8 @@ def test_get_observation_uses_urdf_zero_reference_for_degree_motors(follower):
     }
 
     def _sync_read(data_name, motors=None, normalize=True, num_retry=0):
-        del data_name, num_retry
+        del data_name
+        assert num_retry == follower.config.motor_read_num_retry
         selected = list(follower.bus.motors if motors is None else motors)
         if not normalize:
             return {motor: raw_positions[motor] for motor in selected}
@@ -112,8 +113,17 @@ def test_send_action_clips_degree_targets_with_recorded_ranges(follower):
 
     follower.bus.sync_write.assert_has_calls(
         [
-            call("Goal_Position", {"larm_joint0": 2300}, normalize=False),
-            call("Goal_Position", {"larm_finger_joint": 30.0}),
+            call(
+                "Goal_Position",
+                {"larm_joint0": 2300},
+                normalize=False,
+                num_retry=follower.config.motor_write_num_retry,
+            ),
+            call(
+                "Goal_Position",
+                {"larm_finger_joint": 30.0},
+                num_retry=follower.config.motor_write_num_retry,
+            ),
         ]
     )
     assert sent_action["larm_joint0.pos"] == pytest.approx(((2300 - 2047) * 360) / 4095)

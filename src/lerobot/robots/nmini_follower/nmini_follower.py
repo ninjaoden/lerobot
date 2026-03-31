@@ -101,7 +101,12 @@ class NMiniFollower(Robot):
 
         degree_motors = [motor for motor in motor_names if motor in self._degree_motors]
         if degree_motors:
-            raw_positions = self.bus.sync_read("Present_Position", degree_motors, normalize=False)
+            raw_positions = self.bus.sync_read(
+                "Present_Position",
+                degree_motors,
+                normalize=False,
+                num_retry=self.config.motor_read_num_retry,
+            )
             positions.update(
                 {
                     motor: self._raw_present_to_degrees(motor, int(raw_position))
@@ -111,7 +116,9 @@ class NMiniFollower(Robot):
 
         other_motors = [motor for motor in motor_names if motor not in self._degree_motors]
         if other_motors:
-            normalized_positions = self.bus.sync_read("Present_Position", other_motors)
+            normalized_positions = self.bus.sync_read(
+                "Present_Position", other_motors, num_retry=self.config.motor_read_num_retry
+            )
             positions.update({motor: float(position) for motor, position in normalized_positions.items()})
 
         return positions
@@ -125,7 +132,12 @@ class NMiniFollower(Robot):
             if motor in self._degree_motors
         }
         if degree_goals:
-            self.bus.sync_write("Goal_Position", degree_goals, normalize=False)
+            self.bus.sync_write(
+                "Goal_Position",
+                degree_goals,
+                normalize=False,
+                num_retry=self.config.motor_write_num_retry,
+            )
             sent_positions.update(
                 {
                     motor: self._raw_present_to_degrees(motor, raw_goal)
@@ -137,7 +149,7 @@ class NMiniFollower(Robot):
             motor: float(goal) for motor, goal in goal_positions.items() if motor not in self._degree_motors
         }
         if other_goals:
-            self.bus.sync_write("Goal_Position", other_goals)
+            self.bus.sync_write("Goal_Position", other_goals, num_retry=self.config.motor_write_num_retry)
             sent_positions.update(other_goals)
 
         return sent_positions

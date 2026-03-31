@@ -77,7 +77,12 @@ class NMiniLeader(Teleoperator):
 
         degree_motors = [motor for motor in motor_names if motor in self._degree_motors]
         if degree_motors:
-            raw_positions = self.bus.sync_read("Present_Position", degree_motors, normalize=False)
+            raw_positions = self.bus.sync_read(
+                "Present_Position",
+                degree_motors,
+                normalize=False,
+                num_retry=self.config.motor_read_num_retry,
+            )
             positions.update(
                 {
                     motor: self._raw_present_to_degrees(motor, int(raw_position))
@@ -87,7 +92,9 @@ class NMiniLeader(Teleoperator):
 
         other_motors = [motor for motor in motor_names if motor not in self._degree_motors]
         if other_motors:
-            normalized_positions = self.bus.sync_read("Present_Position", other_motors)
+            normalized_positions = self.bus.sync_read(
+                "Present_Position", other_motors, num_retry=self.config.motor_read_num_retry
+            )
             positions.update({motor: float(position) for motor, position in normalized_positions.items()})
 
         return positions

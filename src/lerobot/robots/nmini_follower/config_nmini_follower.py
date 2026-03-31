@@ -28,6 +28,8 @@ class NMiniFollowerConfig(RobotConfig):
 
     port: str
     disable_torque_on_disconnect: bool = True
+    motor_read_num_retry: int = 2
+    motor_write_num_retry: int = 2
     max_relative_target: float | dict[str, float] | None = None
     cameras: dict[str, CameraConfig] = field(default_factory=dict)
     use_degrees: bool = True
@@ -36,6 +38,12 @@ class NMiniFollowerConfig(RobotConfig):
 
     def __post_init__(self) -> None:
         super().__post_init__()
+
+        if self.motor_read_num_retry < 0:
+            raise ValueError("motor_read_num_retry must be non-negative.")
+
+        if self.motor_write_num_retry < 0:
+            raise ValueError("motor_write_num_retry must be non-negative.")
 
         if len(set(self.full_turn_motors)) != len(self.full_turn_motors):
             raise ValueError("full_turn_motors contains duplicates.")

@@ -97,7 +97,8 @@ def test_get_action_uses_urdf_zero_reference_for_degree_motors(leader):
     }
 
     def _sync_read(data_name, motors=None, normalize=True, num_retry=0):
-        del data_name, num_retry
+        del data_name
+        assert num_retry == leader.config.motor_read_num_retry
         selected = list(leader.bus.motors if motors is None else motors)
         if not normalize:
             return {motor: raw_positions[motor] for motor in selected}
