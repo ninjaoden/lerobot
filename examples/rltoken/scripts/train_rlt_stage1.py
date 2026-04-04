@@ -20,6 +20,7 @@ import argparse
 import json
 import logging
 import time
+from dataclasses import asdict
 from pathlib import Path
 
 import torch
@@ -42,6 +43,9 @@ def parse_args():
     parser.add_argument("--lr", type=float, default=1e-4)
     parser.add_argument("--warmup_steps", type=int, default=200)
     parser.add_argument("--device", type=str, default="cuda")
+    parser.add_argument("--video_backend", type=str, default="auto",
+                        choices=["auto", "torchcodec", "pyav", "video_reader"],
+                        help="Video decoder backend for LeRobotDataset")
     parser.add_argument("--save_every", type=int, default=500)
     parser.add_argument("--log_every", type=int, default=50)
     parser.add_argument("--seed", type=int, default=42)
@@ -60,13 +64,11 @@ def main():
 
     # ── Load frozen SmolVLA ─────────────────────────────────────────────
     logger.info(f"Loading SmolVLA from {args.smolvla_path}...")
-    from lerobot.policies.smolvla.configuration_smolvla import SmolVLAConfig
+    from lerobot.policies.smolvla import processor_smolvla as _processor_smolvla  # noqa: F401
     from lerobot.policies.smolvla.modeling_smolvla import SmolVLAPolicy
+    from lerobot.processor import AddBatchDimensionProcessorStep, PolicyProcessorPipeline
 
-    smolvla_policy = SmolVLAPolicy.from_pretrained(
-        pretrained_name_or_path=args.smolvla_path,
-        config=SmolVLAConfig(load_vlm_weights=True),
-    )
+    smolvla_policy = SmolVLAPolicy.from_pretrained(pretrained_name_or_path=args.smolvla_path)
     smolvla_policy.to(device)
     smolvla_policy.eval()
     for p in smolvla_policy.parameters():
@@ -74,11 +76,33 @@ def main():
     vla_model = smolvla_policy.model
     logger.info("SmolVLA loaded and frozen.")
 
+    preprocessor = PolicyProcessorPipeline.from_pretrained(
+        args.smolvla_path,
+        config_filename="policy_preprocessor.json",
+        overrides={"device_processor": {"device": args.device}},
+    )
+    preprocessor.steps = [
+        step for step in preprocessor.steps if not isinstance(step, AddBatchDimensionProcessorStep)
+    ]
+    logger.info("Loaded SmolVLA preprocessor for rename/tokenize/normalize steps.")
+
     # ── Create RLT encoder + decoder ────────────────────────────────────
     from lerobot.policies.smolvla_rlt.configuration_smolvla_rlt import SmolVLARLTConfig
     from lerobot.policies.smolvla_rlt.modeling_smolvla_rlt import RLTokenDecoder, RLTokenEncoder
 
-    rlt_config = SmolVLARLTConfig(mode="rlt_training")
+    robot_state_feature = smolvla_policy.config.robot_state_feature
+    action_feature = smolvla_policy.config.action_feature
+    rlt_config = SmolVLARLTConfig(
+        mode="rlt_training",
+        chunk_size=smolvla_policy.config.chunk_size,
+        vlm_hidden_dim=vla_model.vlm_with_expert.config.text_config.hidden_size,
+        expert_hidden_dim=vla_model.vlm_with_expert.expert_hidden_size,
+        rlt_lr=args.lr,
+        rlt_warmup_steps=args.warmup_steps,
+        rlt_total_steps=args.steps,
+        action_dim=action_feature.shape[0] if action_feature is not None else SmolVLARLTConfig.action_dim,
+        state_dim=robot_state_feature.shape[0] if robot_state_feature is not None else SmolVLARLTConfig.state_dim,
+    )
     encoder = RLTokenEncoder(rlt_config).to(device)
     decoder = RLTokenDecoder(rlt_config).to(device)
 
@@ -103,7 +127,32 @@ def main():
     logger.info(f"Loading dataset {args.dataset_repo_id}...")
     from lerobot.datasets.lerobot_dataset import LeRobotDataset
 
-    dataset = LeRobotDataset(args.dataset_repo_id)
+    video_backend = None if args.video_backend == "auto" else args.video_backend
+    if video_backend is not None:
+        logger.info(f"Using explicit video backend: {video_backend}")
+    dataset = LeRobotDataset(args.dataset_repo_id, video_backend=video_backend)
+    action_delta_timestamps = [i / dataset.fps for i in range(smolvla_policy.config.chunk_size)]
+    dataset = LeRobotDataset(
+        args.dataset_repo_id,
+        video_backend=video_backend,
+        delta_timestamps={"action": action_delta_timestamps},
+    )
+    logger.info(
+        "Configured action delta_timestamps for %s-step chunks at %s FPS.",
+        smolvla_policy.config.chunk_size,
+        dataset.fps,
+    )
+    available_camera_count = len(dataset.meta.camera_keys)
+    expected_camera_count = len(smolvla_policy.config.image_features)
+    missing_camera_count = max(0, expected_camera_count - available_camera_count)
+    if missing_camera_count > 0:
+        smolvla_policy.config.empty_cameras = max(smolvla_policy.config.empty_cameras, missing_camera_count)
+        logger.info(
+            "Dataset provides %s camera streams but SmolVLA expects %s. Padding %s missing cameras with empty inputs.",
+            available_camera_count,
+            expected_camera_count,
+            missing_camera_count,
+        )
     dataloader = DataLoader(
         dataset,
         batch_size=args.batch_size,
@@ -132,8 +181,7 @@ def main():
             data_iter = iter(dataloader)
             batch = next(data_iter)
 
-        # Move batch to device
-        batch = {k: v.to(device) if isinstance(v, torch.Tensor) else v for k, v in batch.items()}
+        batch = preprocessor(batch)
 
         # Prepare inputs for SmolVLA
         images, img_masks = smolvla_policy.prepare_images(batch)
@@ -149,23 +197,21 @@ def main():
             vlm_emb, expert_emb = vla_model.extract_embeddings(
                 images, img_masks, lang_tokens, lang_masks, state, actions,
             )
+            vlm_emb = vlm_emb.float()
+            expert_emb = expert_emb.float()
 
         # RLT forward: encode → z_rl → decode → reconstruction loss
-        z_rl = encoder(vlm_emb.detach(), expert_emb.detach())
-        vlm_recon, expert_recon = decoder(
-            z_rl,
-            vlm_target_len=vlm_emb.shape[1],
-            expert_target_len=expert_emb.shape[1],
-        )
+        z_rl = encoder(vlm_emb, expert_emb)
+        vlm_recon, expert_recon = decoder(z_rl, vlm_emb, expert_emb)
 
-        vlm_loss = F.mse_loss(vlm_recon, vlm_emb.detach())
-        expert_loss = F.mse_loss(expert_recon, expert_emb.detach())
+        vlm_loss = F.mse_loss(vlm_recon, vlm_emb)
+        expert_loss = F.mse_loss(expert_recon, expert_emb)
         loss = vlm_loss + expert_loss
 
         # Backward + step
         optimizer.zero_grad()
         loss.backward()
-        torch.nn.utils.clip_grad_norm_(params, 1.0)
+        torch.nn.utils.clip_grad_norm_(params, rlt_config.clip_grad_norm)
         optimizer.step()
         scheduler.step()
 
@@ -189,7 +235,7 @@ def main():
                 "encoder_state_dict": encoder.state_dict(),
                 "decoder_state_dict": decoder.state_dict(),
                 "optimizer_state_dict": optimizer.state_dict(),
-                "config": rlt_config.__dict__,
+                "config": asdict(rlt_config),
                 "loss": loss_val,
             }
             ckpt_path = output_dir / f"checkpoint_step{step}.pt"

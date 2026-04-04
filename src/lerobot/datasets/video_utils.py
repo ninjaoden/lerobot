@@ -24,6 +24,7 @@ import threading
 import warnings
 from dataclasses import dataclass, field
 from fractions import Fraction
+from functools import lru_cache
 from pathlib import Path
 from threading import Lock
 from typing import Any, ClassVar
@@ -114,12 +115,23 @@ def resolve_vcodec(vcodec: str) -> str:
     return "libsvtav1"
 
 
+@lru_cache(maxsize=1)
 def get_safe_default_codec():
-    if importlib.util.find_spec("torchcodec"):
-        return "torchcodec"
-    else:
+    if importlib.util.find_spec("torchcodec") is None:
         logging.warning(
             "'torchcodec' is not available in your platform, falling back to 'pyav' as a default decoder"
+        )
+        return "pyav"
+
+    try:
+        importlib.import_module("torchcodec")
+        return "torchcodec"
+    except Exception as exc:  # pragma: no cover - depends on local ffmpeg/torch install
+        error_line = str(exc).strip().splitlines()[0] if str(exc).strip() else "unknown error"
+        logging.warning(
+            "'torchcodec' is installed but unavailable (%s: %s). Falling back to 'pyav'.",
+            type(exc).__name__,
+            error_line,
         )
         return "pyav"
 
