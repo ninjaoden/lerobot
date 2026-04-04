@@ -9,7 +9,6 @@ Architecture:
                                         → [Critic MLP] → Q-values
 """
 
-import copy
 import math
 from collections import deque
 
@@ -68,6 +67,9 @@ class RLTokenEncoder(nn.Module):
         expert_embeddings: Tensor,  # (B, L_expert, expert_hidden_dim)
     ) -> Tensor:
         """Returns z_rl of shape (B, rlt_hidden_dim)."""
+        proj_dtype = self.vlm_proj.weight.dtype
+        vlm_embeddings = vlm_embeddings.to(dtype=proj_dtype)
+        expert_embeddings = expert_embeddings.to(dtype=proj_dtype)
         B = vlm_embeddings.shape[0]
 
         # Project to shared dimension
@@ -94,25 +96,21 @@ class RLTokenEncoder(nn.Module):
 # ─────────────────────────────────────────────────────────────────────────────
 
 class RLTokenDecoder(nn.Module):
-    """Reconstructs VLA embeddings from z_rl for training the encoder.
+    """Autoregressively reconstructs VLA embeddings from z_rl.
 
-    Uses z_rl as a conditioning signal via cross-attention in a transformer
-    decoder to reconstruct the original VLM and expert embeddings.
+    This mirrors the paper's Stage 1 objective more closely than the previous
+    parallel-query decoder: the decoder conditions on the RL token and the
+    stop-gradient history of prior embeddings.
     """
 
     def __init__(self, config: SmolVLARLTConfig):
         super().__init__()
         d = config.rlt_hidden_dim
 
-        # Inverse projection from z_rl back to sequence
+        self.vlm_in_proj = nn.Linear(config.vlm_hidden_dim, d)
+        self.expert_in_proj = nn.Linear(config.expert_hidden_dim, d)
         self.z_proj = nn.Linear(d, d)
 
-        # Learnable query tokens for reconstruction
-        # We use a fixed number of queries and project back to original dims
-        self.vlm_queries = nn.Parameter(torch.randn(1, 1, d) * 0.02)  # single query per token
-        self.expert_queries = nn.Parameter(torch.randn(1, 1, d) * 0.02)
-
-        # Transformer decoder (z_rl conditions reconstruction via cross-attn)
         decoder_layer = nn.TransformerDecoderLayer(
             d_model=d,
             nhead=config.rlt_num_heads,
@@ -135,28 +133,35 @@ class RLTokenDecoder(nn.Module):
 
     def forward(
         self,
-        z_rl: Tensor,                     # (B, d)
-        vlm_target_len: int,               # Number of VLM tokens to reconstruct
-        expert_target_len: int,            # Number of expert tokens to reconstruct
+        z_rl: Tensor,             # (B, d)
+        vlm_targets: Tensor,      # (B, L_vlm, vlm_hidden_dim)
+        expert_targets: Tensor,   # (B, L_expert, expert_hidden_dim)
     ) -> tuple[Tensor, Tensor]:
         """Returns (vlm_recon, expert_recon) matching original shapes."""
-        B = z_rl.shape[0]
+        proj_dtype = self.z_proj.weight.dtype
+        z_rl = z_rl.to(dtype=proj_dtype)
+        vlm_targets = vlm_targets.to(dtype=proj_dtype)
+        expert_targets = expert_targets.to(dtype=proj_dtype)
+        vlm_target_len = vlm_targets.shape[1]
+        expert_target_len = expert_targets.shape[1]
 
-        # Expand z_rl as memory for cross-attention
+        vlm_inputs = self.vlm_in_proj(vlm_targets)
+        expert_inputs = self.expert_in_proj(expert_targets)
+        target_tokens = torch.cat([vlm_inputs, expert_inputs], dim=1)
+
         memory = self.z_proj(z_rl).unsqueeze(1)  # (B, 1, d)
+        decoder_inputs = torch.cat([memory, target_tokens[:, :-1, :]], dim=1)
+        causal_mask = nn.Transformer.generate_square_subsequent_mask(
+            target_tokens.shape[1], device=z_rl.device
+        )
 
-        # Create query sequences
-        vlm_q = self.vlm_queries.expand(B, vlm_target_len, -1)      # (B, L_vlm, d)
-        expert_q = self.expert_queries.expand(B, expert_target_len, -1)  # (B, L_expert, d)
-
-        # Add positional information via simple learned position encoding
-        queries = torch.cat([vlm_q, expert_q], dim=1)  # (B, L_total, d)
-
-        # Decode
-        decoded = self.decoder(queries, memory)  # (B, L_total, d)
+        decoded = self.decoder(
+            tgt=decoder_inputs,
+            memory=memory,
+            tgt_mask=causal_mask,
+        )
         decoded = self.norm(decoded)
 
-        # Split and project back to original dims
         vlm_decoded = decoded[:, :vlm_target_len]
         expert_decoded = decoded[:, vlm_target_len:]
 
@@ -174,7 +179,7 @@ class RLActorMLP(nn.Module):
     """Lightweight actor that refines VLA reference actions using z_rl.
 
     Input: z_rl(256) + state(7) + flattened ref_actions(10*7=70) = 333
-    Output: action mean (10*7=70) + learnable log_std
+    Output: action mean (10*7=70) + fixed log_std
     """
 
     def __init__(self, config: SmolVLARLTConfig):
@@ -191,8 +196,10 @@ class RLActorMLP(nn.Module):
         layers.append(nn.Linear(prev_dim, action_flat))
         self.mlp = nn.Sequential(*layers)
 
-        # Learnable log standard deviation
-        self.log_std = nn.Parameter(torch.zeros(action_flat))
+        self.register_buffer(
+            "log_std",
+            torch.full((action_flat,), math.log(config.actor_std), dtype=torch.float32),
+        )
 
         self.action_flat = action_flat
         self.ref_dropout = config.ref_dropout
@@ -224,6 +231,20 @@ class RLActorMLP(nn.Module):
         action_mean = action_mean.reshape(B, self.config.n_action_steps_rl, self.config.action_dim)
 
         return action_mean, self.log_std
+
+    def sample(
+        self,
+        z_rl: Tensor,
+        state: Tensor,
+        ref_actions: Tensor,
+        training: bool = False,
+    ) -> tuple[Tensor, Tensor, Tensor]:
+        """Sample an action chunk from the paper's Gaussian actor."""
+        action_mean, log_std = self.forward(z_rl, state, ref_actions, training=training)
+        std = log_std.exp().view(1, self.config.n_action_steps_rl, self.config.action_dim)
+        noise = torch.randn_like(action_mean)
+        action = action_mean + noise * std
+        return action, action_mean, log_std
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -381,12 +402,8 @@ class SmolVLARLTPolicy(PreTrainedPolicy):
         # Encode
         z_rl = self.rlt_encoder(vlm_target, expert_target)  # (B, 256)
 
-        # Decode
-        vlm_recon, expert_recon = self.rlt_decoder(
-            z_rl,
-            vlm_target_len=vlm_target.shape[1],
-            expert_target_len=expert_target.shape[1],
-        )
+        # Decode autoregressively, conditioning on stop-gradient targets.
+        vlm_recon, expert_recon = self.rlt_decoder(z_rl, vlm_target, expert_target)
 
         # Reconstruction loss (MSE)
         vlm_loss = F.mse_loss(vlm_recon, vlm_target)
@@ -415,11 +432,10 @@ class SmolVLARLTPolicy(PreTrainedPolicy):
     ) -> dict[str, Tensor]:
         """Compute TD3-style twin critic loss."""
         with torch.no_grad():
-            # Target actions from actor (no exploration noise for simplicity)
-            next_action_mean, _ = self.actor(next_z_rl, next_state, next_ref_actions)
-            # Target Q from target critic
-            target_q = self.critic_target.q_min(next_z_rl, next_state, next_action_mean)
-            td_target = rewards + self.config.discount * (1.0 - dones) * target_q
+            next_actions, _, _ = self.actor.sample(next_z_rl, next_state, next_ref_actions)
+            target_q = self.critic_target.q_min(next_z_rl, next_state, next_actions)
+            chunk_discount = self.config.discount ** self.config.n_action_steps_rl
+            td_target = rewards + chunk_discount * (1.0 - dones) * target_q
 
         q1, q2 = self.critic(z_rl, state, actions)
         critic_loss = F.mse_loss(q1, td_target) + F.mse_loss(q2, td_target)
@@ -436,16 +452,17 @@ class SmolVLARLTPolicy(PreTrainedPolicy):
         z_rl: Tensor,           # (B, 256)
         state: Tensor,           # (B, state_dim)
         ref_actions: Tensor,     # (B, n_action_steps_rl, action_dim)
+        bc_target: Tensor | None = None,
     ) -> dict[str, Tensor]:
         """Compute actor loss: maximize Q + BC regularization."""
-        action_mean, _ = self.actor(z_rl, state, ref_actions, training=True)
+        if bc_target is None:
+            bc_target = ref_actions
+        sampled_actions, _, _ = self.actor.sample(z_rl, state, ref_actions, training=True)
 
-        # Q-value maximization
-        q_value = self.critic.q_min(z_rl.detach(), state, action_mean)
+        q_value = self.critic.q_min(z_rl.detach(), state, sampled_actions)
         q_loss = -q_value.mean()
 
-        # BC regularization: stay close to reference actions
-        bc_loss = F.mse_loss(action_mean, ref_actions)
+        bc_loss = F.mse_loss(sampled_actions, bc_target)
 
         actor_loss = q_loss + self.config.bc_weight * bc_loss
 
@@ -525,6 +542,10 @@ class SmolVLARLTPolicy(PreTrainedPolicy):
         action_mean, _ = self.actor(z_rl, state_rl, ref_actions_sub)
 
         return action_mean
+
+    @torch.no_grad()
+    def predict_action_chunk(self, batch: dict[str, Tensor], **kwargs) -> Tensor:
+        return self._get_action_chunk(batch)
 
     def _prepare_images(self, batch: dict[str, Tensor]) -> tuple[list[Tensor], list[Tensor]]:
         """Prepare images using SmolVLA's preprocessing pattern."""

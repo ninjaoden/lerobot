@@ -51,6 +51,7 @@ class SmolVLARLTConfig(PreTrainedConfig):
 
     # ── Actor MLP ───────────────────────────────────────────────────────
     actor_hidden_dims: list[int] = field(default_factory=lambda: [256, 256])
+    actor_std: float = 0.1        # Fixed Gaussian std used by the RL actor
     ref_dropout: float = 0.5      # Probability of zeroing ref_actions during actor training
 
     # ── Critic MLP (twin Q) ─────────────────────────────────────────────
@@ -86,6 +87,7 @@ class SmolVLARLTConfig(PreTrainedConfig):
     # ── Stage 2 optimizer ───────────────────────────────────────────────
     actor_lr: float = 3e-4
     critic_lr: float = 3e-4
+    clip_grad_norm: float = 10.0
 
     # ── Normalization ───────────────────────────────────────────────────
     normalization_mapping: dict[str, NormalizationMode] = field(
@@ -113,6 +115,15 @@ class SmolVLARLTConfig(PreTrainedConfig):
             weight_decay=self.rlt_weight_decay,
             grad_clip_norm=1.0,
         )
+
+    def get_scheduler_preset(self):
+        # Stage 1/2 scripts build their schedulers manually.
+        return None
+
+    def validate_features(self) -> None:
+        # RLT reuses SmolVLA preprocessing and is often instantiated before
+        # dataset-driven features are populated, so we keep validation minimal.
+        return None
 
     @property
     def observation_delta_indices(self) -> list:
