@@ -27,7 +27,12 @@ import torch
 import torch.nn.functional as F
 from torch.utils.data import DataLoader
 
-logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
+from runtime_utils import (
+    configure_empty_cameras_for_dataset,
+    load_policy_preprocessor,
+)
+
+logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s", force=True)
 logger = logging.getLogger(__name__)
 
 
@@ -37,6 +42,8 @@ def parse_args():
                         help="Path to pretrained SmolVLA checkpoint")
     parser.add_argument("--dataset_repo_id", type=str, required=True,
                         help="HuggingFace dataset repo ID for demo data")
+    parser.add_argument("--dataset_root", type=str, default=None,
+                        help="Optional local LeRobot dataset root")
     parser.add_argument("--output_dir", type=str, default="checkpoints/rlt_stage1")
     parser.add_argument("--steps", type=int, default=5000)
     parser.add_argument("--batch_size", type=int, default=16)
@@ -46,8 +53,12 @@ def parse_args():
     parser.add_argument("--video_backend", type=str, default="auto",
                         choices=["auto", "torchcodec", "pyav", "video_reader"],
                         help="Video decoder backend for LeRobotDataset")
+    parser.add_argument("--num_workers", type=int, default=0,
+                        help="DataLoader workers. Use 0 for pyav stability.")
     parser.add_argument("--save_every", type=int, default=500)
     parser.add_argument("--log_every", type=int, default=50)
+    parser.add_argument("--drop_language", action="store_true",
+                        help="Zero the language attention mask during Stage 1 to match the paper's fixed-instruction setup")
     parser.add_argument("--seed", type=int, default=42)
     return parser.parse_args()
 
@@ -60,13 +71,12 @@ def main():
     output_dir.mkdir(parents=True, exist_ok=True)
 
     device = torch.device(args.device)
+    logger.info("Stage1 starting")
     logger.info(f"Device: {device}")
 
     # ── Load frozen SmolVLA ─────────────────────────────────────────────
     logger.info(f"Loading SmolVLA from {args.smolvla_path}...")
-    from lerobot.policies.smolvla import processor_smolvla as _processor_smolvla  # noqa: F401
     from lerobot.policies.smolvla.modeling_smolvla import SmolVLAPolicy
-    from lerobot.processor import AddBatchDimensionProcessorStep, PolicyProcessorPipeline
 
     smolvla_policy = SmolVLAPolicy.from_pretrained(pretrained_name_or_path=args.smolvla_path)
     smolvla_policy.to(device)
@@ -76,14 +86,7 @@ def main():
     vla_model = smolvla_policy.model
     logger.info("SmolVLA loaded and frozen.")
 
-    preprocessor = PolicyProcessorPipeline.from_pretrained(
-        args.smolvla_path,
-        config_filename="policy_preprocessor.json",
-        overrides={"device_processor": {"device": args.device}},
-    )
-    preprocessor.steps = [
-        step for step in preprocessor.steps if not isinstance(step, AddBatchDimensionProcessorStep)
-    ]
+    preprocessor = load_policy_preprocessor(args.smolvla_path, args.device)
     logger.info("Loaded SmolVLA preprocessor for rename/tokenize/normalize steps.")
 
     # ── Create RLT encoder + decoder ────────────────────────────────────
@@ -130,10 +133,11 @@ def main():
     video_backend = None if args.video_backend == "auto" else args.video_backend
     if video_backend is not None:
         logger.info(f"Using explicit video backend: {video_backend}")
-    dataset = LeRobotDataset(args.dataset_repo_id, video_backend=video_backend)
+    dataset = LeRobotDataset(args.dataset_repo_id, root=args.dataset_root, video_backend=video_backend)
     action_delta_timestamps = [i / dataset.fps for i in range(smolvla_policy.config.chunk_size)]
     dataset = LeRobotDataset(
         args.dataset_repo_id,
+        root=args.dataset_root,
         video_backend=video_backend,
         delta_timestamps={"action": action_delta_timestamps},
     )
@@ -142,24 +146,22 @@ def main():
         smolvla_policy.config.chunk_size,
         dataset.fps,
     )
-    available_camera_count = len(dataset.meta.camera_keys)
-    expected_camera_count = len(smolvla_policy.config.image_features)
-    missing_camera_count = max(0, expected_camera_count - available_camera_count)
+    missing_camera_count = configure_empty_cameras_for_dataset(smolvla_policy, dataset.meta.features)
     if missing_camera_count > 0:
-        smolvla_policy.config.empty_cameras = max(smolvla_policy.config.empty_cameras, missing_camera_count)
         logger.info(
             "Dataset provides %s camera streams but SmolVLA expects %s. Padding %s missing cameras with empty inputs.",
-            available_camera_count,
-            expected_camera_count,
+            len(dataset.meta.camera_keys),
+            len(smolvla_policy.config.image_features),
             missing_camera_count,
         )
     dataloader = DataLoader(
         dataset,
         batch_size=args.batch_size,
         shuffle=True,
-        num_workers=4,
-        pin_memory=True,
+        num_workers=args.num_workers,
+        pin_memory=device.type == "cuda",
         drop_last=True,
+        persistent_workers=args.num_workers > 0,
     )
     data_iter = iter(dataloader)
     logger.info(f"Dataset loaded: {len(dataset)} samples")
@@ -174,6 +176,7 @@ def main():
     decoder.train()
 
     for step in range(1, args.steps + 1):
+        logger.info("Step %s: fetching batch", step)
         # Get batch (cycle through dataset)
         try:
             batch = next(data_iter)
@@ -181,6 +184,7 @@ def main():
             data_iter = iter(dataloader)
             batch = next(data_iter)
 
+        logger.info("Step %s: preprocessing batch", step)
         batch = preprocessor(batch)
 
         # Prepare inputs for SmolVLA
@@ -191,8 +195,12 @@ def main():
         from lerobot.utils.constants import OBS_LANGUAGE_ATTENTION_MASK, OBS_LANGUAGE_TOKENS
         lang_tokens = batch[OBS_LANGUAGE_TOKENS]
         lang_masks = batch[OBS_LANGUAGE_ATTENTION_MASK]
+        if args.drop_language:
+            lang_tokens = torch.zeros_like(lang_tokens)
+            lang_masks = torch.zeros_like(lang_masks)
 
         # Extract embeddings from frozen VLA
+        logger.info("Step %s: extracting embeddings", step)
         with torch.no_grad():
             vlm_emb, expert_emb = vla_model.extract_embeddings(
                 images, img_masks, lang_tokens, lang_masks, state, actions,
@@ -201,6 +209,7 @@ def main():
             expert_emb = expert_emb.float()
 
         # RLT forward: encode → z_rl → decode → reconstruction loss
+        logger.info("Step %s: encoder/decoder forward", step)
         z_rl = encoder(vlm_emb, expert_emb)
         vlm_recon, expert_recon = decoder(z_rl, vlm_emb, expert_emb)
 
@@ -209,6 +218,7 @@ def main():
         loss = vlm_loss + expert_loss
 
         # Backward + step
+        logger.info("Step %s: backward", step)
         optimizer.zero_grad()
         loss.backward()
         torch.nn.utils.clip_grad_norm_(params, rlt_config.clip_grad_norm)
@@ -230,6 +240,7 @@ def main():
 
         # Save checkpoint
         if step % args.save_every == 0 or step == args.steps:
+            logger.info("Step %s: saving checkpoint", step)
             ckpt = {
                 "step": step,
                 "encoder_state_dict": encoder.state_dict(),

@@ -93,8 +93,10 @@ class TestRLTokenDecoder:
     def test_output_shapes(self, config, device):
         decoder = RLTokenDecoder(config).to(device)
         z_rl = torch.randn(BATCH_SIZE, config.rlt_hidden_dim, device=device)
+        vlm_targets = torch.randn(BATCH_SIZE, VLM_SEQ_LEN, config.vlm_hidden_dim, device=device)
+        expert_targets = torch.randn(BATCH_SIZE, EXPERT_SEQ_LEN, config.expert_hidden_dim, device=device)
 
-        vlm_recon, expert_recon = decoder(z_rl, VLM_SEQ_LEN, EXPERT_SEQ_LEN)
+        vlm_recon, expert_recon = decoder(z_rl, vlm_targets, expert_targets)
 
         assert vlm_recon.shape == (BATCH_SIZE, VLM_SEQ_LEN, config.vlm_hidden_dim)
         assert expert_recon.shape == (BATCH_SIZE, EXPERT_SEQ_LEN, config.expert_hidden_dim)
@@ -107,7 +109,7 @@ class TestRLTokenDecoder:
         expert_emb = torch.randn(BATCH_SIZE, EXPERT_SEQ_LEN, config.expert_hidden_dim, device=device)
 
         z_rl = encoder(vlm_emb, expert_emb)
-        vlm_recon, expert_recon = decoder(z_rl, VLM_SEQ_LEN, EXPERT_SEQ_LEN)
+        vlm_recon, expert_recon = decoder(z_rl, vlm_emb, expert_emb)
 
         vlm_loss = torch.nn.functional.mse_loss(vlm_recon, vlm_emb.detach())
         expert_loss = torch.nn.functional.mse_loss(expert_recon, expert_emb.detach())
