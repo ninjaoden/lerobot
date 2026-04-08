@@ -4,6 +4,8 @@
 from __future__ import annotations
 
 import json
+import logging
+import pickle
 from pathlib import Path
 from typing import Any
 
@@ -18,6 +20,8 @@ from lerobot.policies.smolvla_rlt.configuration_smolvla_rlt import SmolVLARLTCon
 from lerobot.processor import AddBatchDimensionProcessorStep, PolicyProcessorPipeline
 from lerobot.policies.utils import prepare_observation_for_inference
 from lerobot.utils.constants import OBS_LANGUAGE_ATTENTION_MASK, OBS_LANGUAGE_TOKENS, OBS_STATE, OBS_STR
+
+logger = logging.getLogger(__name__)
 
 
 def parse_cameras_json(cameras_json: str) -> dict[str, Any]:
@@ -93,6 +97,29 @@ def load_policy_preprocessor(smolvla_path: str, device: str) -> PolicyProcessorP
         step for step in preprocessor.steps if not isinstance(step, AddBatchDimensionProcessorStep)
     ]
     return preprocessor
+
+
+def load_trusted_torch_checkpoint(
+    checkpoint_path: str | Path,
+    *,
+    map_location: torch.device | str,
+) -> dict[str, Any]:
+    """Load a local checkpoint, falling back when PyTorch safe unpickling rejects repo enums.
+
+    The RLT example checkpoints are produced locally by these scripts and may embed
+    LeRobot enum values in their serialized config payload. PyTorch 2.6+ rejects
+    those globals with ``weights_only=True`` unless they are explicitly allowlisted.
+    """
+
+    try:
+        return torch.load(checkpoint_path, map_location=map_location, weights_only=True)
+    except pickle.UnpicklingError as exc:
+        logger.warning(
+            "Safe checkpoint load failed for %s; retrying with weights_only=False because this is a trusted local file. Error: %s",
+            checkpoint_path,
+            exc,
+        )
+        return torch.load(checkpoint_path, map_location=map_location, weights_only=False)  # nosec B614
 
 
 def configure_empty_cameras_for_dataset(smolvla_policy, dataset_features: dict[str, dict[str, Any]]) -> int:

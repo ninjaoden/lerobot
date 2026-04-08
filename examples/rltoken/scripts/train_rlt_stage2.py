@@ -30,6 +30,7 @@ from runtime_utils import (
     infer_default_teleop_type,
     load_dataset_metadata,
     load_policy_preprocessor,
+    load_trusted_torch_checkpoint,
     make_rlt_config_from_stage1_checkpoint,
     parse_cameras_json,
     tensor_to_robot_action,
@@ -335,7 +336,7 @@ def main():
     preprocessor = load_policy_preprocessor(args.smolvla_path, args.device)
 
     logger.info("Loading Stage 1 checkpoint from %s...", args.rlt_checkpoint)
-    stage1_ckpt = torch.load(args.rlt_checkpoint, map_location=device, weights_only=True)
+    stage1_ckpt = load_trusted_torch_checkpoint(args.rlt_checkpoint, map_location=device)
     rlt_config = make_rlt_config_from_stage1_checkpoint(
         stage1_ckpt,
         smolvla_policy,

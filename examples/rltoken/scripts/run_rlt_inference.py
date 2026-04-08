@@ -21,6 +21,7 @@ from runtime_utils import (
     get_joint_names,
     load_dataset_metadata,
     load_policy_preprocessor,
+    load_trusted_torch_checkpoint,
     make_rlt_config_from_stage1_checkpoint,
     parse_cameras_json,
     tensor_to_robot_action,
@@ -128,7 +129,7 @@ def main():
 
     preprocessor = load_policy_preprocessor(args.smolvla_path, args.device)
 
-    stage1_ckpt = torch.load(args.rlt_checkpoint, map_location=device, weights_only=True)
+    stage1_ckpt = load_trusted_torch_checkpoint(args.rlt_checkpoint, map_location=device)
     rlt_config = make_rlt_config_from_stage1_checkpoint(
         stage1_ckpt,
         smolvla_policy,
@@ -141,7 +142,7 @@ def main():
     for param in rlt_policy.rlt_encoder.parameters():
         param.requires_grad = False
 
-    actor_ckpt = torch.load(args.actor_checkpoint, map_location=device, weights_only=True)
+    actor_ckpt = load_trusted_torch_checkpoint(args.actor_checkpoint, map_location=device)
     rlt_policy.actor.load_state_dict(actor_ckpt["actor_state_dict"])
     rlt_policy.actor.eval()
 
