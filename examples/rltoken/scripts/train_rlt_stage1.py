@@ -59,6 +59,14 @@ def parse_args():
     parser.add_argument("--log_every", type=int, default=50)
     parser.add_argument("--drop_language", action="store_true",
                         help="Zero the language attention mask during Stage 1 to match the paper's fixed-instruction setup")
+    parser.add_argument("--wandb_enable", action="store_true",
+                        help="Log Stage 1 training metrics to Weights & Biases")
+    parser.add_argument("--wandb_project", type=str, default="rltoken",
+                        help="Weights & Biases project name")
+    parser.add_argument("--wandb_entity", type=str, default=None,
+                        help="Optional Weights & Biases entity/team")
+    parser.add_argument("--wandb_run_name", type=str, default=None,
+                        help="Optional Weights & Biases run name")
     parser.add_argument("--seed", type=int, default=42)
     return parser.parse_args()
 
@@ -71,6 +79,7 @@ def main():
     output_dir.mkdir(parents=True, exist_ok=True)
 
     device = torch.device(args.device)
+    wandb_run = None
     logger.info("Stage1 starting")
     logger.info(f"Device: {device}")
 
@@ -166,6 +175,20 @@ def main():
     data_iter = iter(dataloader)
     logger.info(f"Dataset loaded: {len(dataset)} samples")
 
+    if args.wandb_enable:
+        import wandb
+
+        wandb_run = wandb.init(
+            project=args.wandb_project,
+            entity=args.wandb_entity,
+            name=args.wandb_run_name,
+            config=vars(args),
+        )
+        logger.info(
+            "W&B enabled%s",
+            "" if wandb_run is None else f" | Run: {wandb_run.name} | URL: {wandb_run.get_url()}",
+        )
+
     # ── Training loop ───────────────────────────────────────────────────
     logger.info(f"Starting training for {args.steps} steps...")
     loss_history = []
@@ -175,94 +198,113 @@ def main():
     encoder.train()
     decoder.train()
 
-    for step in range(1, args.steps + 1):
-        logger.info("Step %s: fetching batch", step)
-        # Get batch (cycle through dataset)
-        try:
-            batch = next(data_iter)
-        except StopIteration:
-            data_iter = iter(dataloader)
-            batch = next(data_iter)
+    total_time = None
+    try:
+        for step in range(1, args.steps + 1):
+            # Get batch (cycle through dataset)
+            try:
+                batch = next(data_iter)
+            except StopIteration:
+                data_iter = iter(dataloader)
+                batch = next(data_iter)
 
-        logger.info("Step %s: preprocessing batch", step)
-        batch = preprocessor(batch)
+            batch = preprocessor(batch)
 
-        # Prepare inputs for SmolVLA
-        images, img_masks = smolvla_policy.prepare_images(batch)
-        state = smolvla_policy.prepare_state(batch)
-        actions = smolvla_policy.prepare_action(batch)
+            # Prepare inputs for SmolVLA
+            images, img_masks = smolvla_policy.prepare_images(batch)
+            state = smolvla_policy.prepare_state(batch)
+            actions = smolvla_policy.prepare_action(batch)
 
-        from lerobot.utils.constants import OBS_LANGUAGE_ATTENTION_MASK, OBS_LANGUAGE_TOKENS
-        lang_tokens = batch[OBS_LANGUAGE_TOKENS]
-        lang_masks = batch[OBS_LANGUAGE_ATTENTION_MASK]
-        if args.drop_language:
-            lang_tokens = torch.zeros_like(lang_tokens)
-            lang_masks = torch.zeros_like(lang_masks)
+            from lerobot.utils.constants import OBS_LANGUAGE_ATTENTION_MASK, OBS_LANGUAGE_TOKENS
+            lang_tokens = batch[OBS_LANGUAGE_TOKENS]
+            lang_masks = batch[OBS_LANGUAGE_ATTENTION_MASK]
+            if args.drop_language:
+                lang_tokens = torch.zeros_like(lang_tokens)
+                lang_masks = torch.zeros_like(lang_masks)
 
-        # Extract embeddings from frozen VLA
-        logger.info("Step %s: extracting embeddings", step)
-        with torch.no_grad():
-            vlm_emb, expert_emb = vla_model.extract_embeddings(
-                images, img_masks, lang_tokens, lang_masks, state, actions,
-            )
-            vlm_emb = vlm_emb.float()
-            expert_emb = expert_emb.float()
+            # Extract embeddings from frozen VLA
+            with torch.no_grad():
+                vlm_emb, expert_emb = vla_model.extract_embeddings(
+                    images, img_masks, lang_tokens, lang_masks, state, actions,
+                )
+                vlm_emb = vlm_emb.float()
+                expert_emb = expert_emb.float()
 
-        # RLT forward: encode → z_rl → decode → reconstruction loss
-        logger.info("Step %s: encoder/decoder forward", step)
-        z_rl = encoder(vlm_emb, expert_emb)
-        vlm_recon, expert_recon = decoder(z_rl, vlm_emb, expert_emb)
+            # RLT forward: encode → z_rl → decode → reconstruction loss
+            z_rl = encoder(vlm_emb, expert_emb)
+            vlm_recon, expert_recon = decoder(z_rl, vlm_emb, expert_emb)
 
-        vlm_loss = F.mse_loss(vlm_recon, vlm_emb)
-        expert_loss = F.mse_loss(expert_recon, expert_emb)
-        loss = vlm_loss + expert_loss
+            vlm_loss = F.mse_loss(vlm_recon, vlm_emb)
+            expert_loss = F.mse_loss(expert_recon, expert_emb)
+            loss = vlm_loss + expert_loss
 
-        # Backward + step
-        logger.info("Step %s: backward", step)
-        optimizer.zero_grad()
-        loss.backward()
-        torch.nn.utils.clip_grad_norm_(params, rlt_config.clip_grad_norm)
-        optimizer.step()
-        scheduler.step()
+            # Backward + step
+            optimizer.zero_grad()
+            loss.backward()
+            torch.nn.utils.clip_grad_norm_(params, rlt_config.clip_grad_norm)
+            optimizer.step()
+            scheduler.step()
 
-        loss_val = loss.item()
-        loss_history.append(loss_val)
+            loss_val = loss.item()
+            vlm_loss_val = vlm_loss.item()
+            expert_loss_val = expert_loss.item()
+            lr = scheduler.get_last_lr()[0]
+            loss_history.append(loss_val)
 
-        # Logging
-        if step % args.log_every == 0:
-            elapsed = time.time() - start_time
-            it_per_sec = step / elapsed
-            logger.info(
-                f"Step {step}/{args.steps} | Loss: {loss_val:.4f} "
-                f"(VLM: {vlm_loss.item():.4f}, Expert: {expert_loss.item():.4f}) | "
-                f"LR: {scheduler.get_last_lr()[0]:.2e} | {it_per_sec:.1f} it/s"
-            )
+            if wandb_run is not None:
+                wandb_run.log(
+                    {
+                        "train/loss": loss_val,
+                        "train/vlm_loss": vlm_loss_val,
+                        "train/expert_loss": expert_loss_val,
+                        "train/lr": lr,
+                    },
+                    step=step,
+                )
 
-        # Save checkpoint
-        if step % args.save_every == 0 or step == args.steps:
-            logger.info("Step %s: saving checkpoint", step)
-            ckpt = {
-                "step": step,
-                "encoder_state_dict": encoder.state_dict(),
-                "decoder_state_dict": decoder.state_dict(),
-                "optimizer_state_dict": optimizer.state_dict(),
-                "config": asdict(rlt_config),
-                "loss": loss_val,
-            }
-            ckpt_path = output_dir / f"checkpoint_step{step}.pt"
-            torch.save(ckpt, ckpt_path)
-            logger.info(f"Saved checkpoint: {ckpt_path}")
+            # Logging
+            if step % args.log_every == 0 or step == args.steps:
+                elapsed = time.time() - start_time
+                it_per_sec = step / elapsed
+                logger.info(
+                    f"Step {step}/{args.steps} | Loss: {loss_val:.4f} "
+                    f"(VLM: {vlm_loss_val:.4f}, Expert: {expert_loss_val:.4f}) | "
+                    f"LR: {lr:.2e} | {it_per_sec:.1f} it/s"
+                )
 
-            if loss_val < best_loss:
-                best_loss = loss_val
-                torch.save(ckpt, output_dir / "best_checkpoint.pt")
-                logger.info(f"New best loss: {best_loss:.4f}")
+            # Save checkpoint
+            if step % args.save_every == 0 or step == args.steps:
+                ckpt = {
+                    "step": step,
+                    "encoder_state_dict": encoder.state_dict(),
+                    "decoder_state_dict": decoder.state_dict(),
+                    "optimizer_state_dict": optimizer.state_dict(),
+                    "config": asdict(rlt_config),
+                    "loss": loss_val,
+                }
+                ckpt_path = output_dir / f"checkpoint_step{step}.pt"
+                torch.save(ckpt, ckpt_path)
+                logger.info(f"Saved checkpoint: {ckpt_path}")
+
+                if loss_val < best_loss:
+                    best_loss = loss_val
+                    torch.save(ckpt, output_dir / "best_checkpoint.pt")
+                    logger.info(f"New best loss: {best_loss:.4f}")
+    finally:
+        if wandb_run is not None:
+            if total_time is None:
+                total_time = time.time() - start_time
+            wandb_run.summary["best_loss"] = best_loss
+            wandb_run.summary["total_time_s"] = total_time
+            wandb_run.summary["steps"] = args.steps
+            wandb_run.finish()
 
     # Save final loss history
     with open(output_dir / "loss_history.json", "w") as f:
         json.dump(loss_history, f)
 
-    total_time = time.time() - start_time
+    if total_time is None:
+        total_time = time.time() - start_time
     logger.info(f"Training complete! {args.steps} steps in {total_time:.1f}s ({total_time/60:.1f}min)")
     logger.info(f"Best loss: {best_loss:.4f}")
     logger.info(f"Checkpoints saved to: {output_dir}")
